@@ -1,3 +1,12 @@
+# Universidad Politécnica Salesiana
+## Sistemas Distribuidos — Práctica de CI/CD
+
+**Proyecto:** `inventario-app` (De un commit a producción)  
+**Integrantes:** Robinson Redrovan & Bryam Mejía  
+**Fecha:** 27 de julio de 2026  
+
+---
+
 # inventario-app — CI/CD Pipeline Completo
 
 Catálogo de inventario con interfaz web y base de datos local. Este repositorio incluye el pipeline completo de CI/CD construido como parte del Examen Final — Práctica CI/CD.
