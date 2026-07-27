@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventario-app-blue
+  namespace: default
+  labels:
+    app: inventario-app
+    slot: blue
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: inventario-app
+      slot: blue
+  template:
+    metadata:
+      labels:
+        app: inventario-app
+        slot: blue
+    spec:
+      containers:
+        - name: inventario-app
+          # Versión estable (v1) — color azul
+          image: ghcr.io/redrovan/inventario-app:latest
+          ports:
+            - containerPort: 3000
+          env:
+            - name: PORT
+              value: "3000"
+            - name: APP_VERSION
+              value: "v1"
+            - name: APP_COLOR
+              value: "blue"
+            - name: STARTUP_DELAY_SECONDS
+              value: "0"
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: inventario-secret
+                  key: API_KEY
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "200m"

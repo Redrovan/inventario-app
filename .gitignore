@@ -1,0 +1,12 @@
+node_modules/
+npm-debug.log
+.DS_Store
+data/products.json
+data/test-products.json
+
+# Variables de entorno y secretos — NUNCA versionar
+.env
+.env.*
+*.secret
+*.token
+secrets/

@@ -1,0 +1,91 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventario-app
+  namespace: default
+  labels:
+    app: inventario-app
+spec:
+  replicas: 2
+
+  # ─── Estrategia Rolling Update ───────────────────────────────────────────
+  # Durante una actualización, Kubernetes nunca dejará caer más de 1 réplica
+  # (maxUnavailable: 1) ni levantará más de 1 pod extra (maxSurge: 1).
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+
+  selector:
+    matchLabels:
+      app: inventario-app
+
+  template:
+    metadata:
+      labels:
+        app: inventario-app
+    spec:
+      containers:
+        - name: inventario-app
+          image: ghcr.io/redrovan/inventario-app:latest
+          ports:
+            - containerPort: 3000
+
+          # ─── Variables de entorno ────────────────────────────────────────
+          env:
+            - name: PORT
+              value: "3000"
+            - name: APP_VERSION
+              value: "v1"
+            - name: APP_COLOR
+              value: "blue"
+            - name: STARTUP_DELAY_SECONDS
+              value: "15"
+            # API_KEY se consume desde el Secret de Kubernetes (nunca en texto plano)
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: inventario-secret
+                  key: API_KEY
+
+          # ─── Readiness Probe ─────────────────────────────────────────────
+          # Ajustada para tolerar el arranque lento de STARTUP_DELAY_SECONDS=15:
+          # - initialDelaySeconds: 20  → espera 20s antes del primer chequeo
+          # - periodSeconds: 5         → chequea cada 5s
+          # - failureThreshold: 6      → tolera 6 fallos (~30s adicionales)
+          # Total tolerancia: 20 + (6 × 5) = 50s antes de marcar como no listo
+          #
+          # ¿Qué pasaría si en vez de ajustar el probe se aumentaran réplicas?
+          # → Kubernetes vería los pods nuevos como nunca listos y los terminaría
+          #   (CrashLoopBackOff o pod Pending), porque el probe fallaría igualmente
+          #   sin importar cuántas réplicas haya. El problema no es de capacidad
+          #   sino de configuración del probe.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            initialDelaySeconds: 20
+            periodSeconds: 5
+            failureThreshold: 6
+            successThreshold: 1
+
+          # ─── Liveness Probe ──────────────────────────────────────────────
+          # initialDelaySeconds mayor que el readiness para no matar el pod
+          # mientras aún está en la ventana de arranque lento.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            initialDelaySeconds: 40
+            periodSeconds: 10
+            failureThreshold: 3
+
+          # ─── Recursos ────────────────────────────────────────────────────
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "200m"

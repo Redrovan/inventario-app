@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventario-app-bluegreen
+  namespace: default
+  labels:
+    app: inventario-app
+  annotations:
+    # Documenta qué slot está activo actualmente
+    # Actualizar este comentario al hacer el corte de tráfico
+    deployment.kubernetes.io/active-slot: "blue"
+spec:
+  # NodePort para acceso externo desde Minikube
+  type: NodePort
+  # ─── SELECTOR DE CORTE DE TRÁFICO ────────────────────────────────────────
+  # Cambiar slot: blue → slot: green (o viceversa) dirige TODO el tráfico
+  # al nuevo deployment de forma instantánea y atómica.
+  #
+  # Comando para cortar a GREEN:
+  #   kubectl patch service inventario-app-bluegreen \
+  #     -p '{"spec":{"selector":{"slot":"green"}}}'
+  #
+  # Comando para revertir a BLUE:
+  #   kubectl patch service inventario-app-bluegreen \
+  #     -p '{"spec":{"selector":{"slot":"blue"}}}'
+  # ─────────────────────────────────────────────────────────────────────────
+  selector:
+    app: inventario-app
+    slot: blue
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 3000
+      nodePort: 30081

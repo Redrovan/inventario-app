@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventario-app
+  namespace: default
+  labels:
+    app: inventario-app
+spec:
+  # NodePort para acceso externo desde Minikube
+  type: NodePort
+  selector:
+    app: inventario-app
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 3000
+      # nodePort fijo para facilitar las pruebas (rango válido: 30000-32767)
+      nodePort: 30080
