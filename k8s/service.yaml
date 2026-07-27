@@ -16,4 +16,4 @@ spec:
       port: 80
       targetPort: 3000
       # nodePort fijo para facilitar las pruebas (rango válido: 30000-32767)
-      nodePort: 30080
+      nodePort: 30085
