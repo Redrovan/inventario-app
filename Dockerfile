@@ -1,5 +1,6 @@
 # ─── Etapa 1: builder ────────────────────────────────────────────────────────
 # Instala dependencias y ejecuta los tests.
+
 # Si npm test falla, el build falla aquí y la imagen no se produce.
 FROM node:20-slim AS builder
 
