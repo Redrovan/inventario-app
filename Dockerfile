@@ -1,7 +1,7 @@
 # ─── Etapa 1: builder ────────────────────────────────────────────────────────
 # Instala dependencias y ejecuta los tests.
 # Si npm test falla, el build falla aquí y la imagen no se produce.
-FROM node:20-alpine AS builder
+FROM node:20-slim AS builder
 
 WORKDIR /app
 
@@ -21,10 +21,10 @@ RUN npm test
 
 # ─── Etapa 2: runner ─────────────────────────────────────────────────────────
 # Imagen final mínima: solo lo necesario para ejecutar la aplicación.
-FROM node:20-alpine AS runner
+FROM node:20-slim AS runner
 
 # Crear usuario no-root para seguridad
-RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+RUN groupadd -r appgroup && useradd -r -g appgroup appuser
 
 WORKDIR /app
 
