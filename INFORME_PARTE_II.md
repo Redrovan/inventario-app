@@ -2,7 +2,7 @@
 
 **Asignatura:** Integración y Despliegue Continuo (CI/CD)  
 **Proyecto:** `inventario-app`  
-**Estudiante / Usuario:** Redrovan  
+**Estudiante / Usuario:** Robinson Redrovan y Bryam Mejia  
 **Fecha:** 27 de julio de 2026  
 
 ---
