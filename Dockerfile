@@ -24,6 +24,10 @@ RUN npm test
 # Imagen final mínima: solo lo necesario para ejecutar la aplicación.
 FROM node:20-slim AS runner
 
+# Parchear paquetes del SO para eliminar CVEs detectados por Trivy
+# (apt-get upgrade aplica los parches disponibles en la imagen base)
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
+
 # Crear usuario no-root para seguridad
 RUN groupadd -r appgroup && useradd -r -g appgroup appuser
 
