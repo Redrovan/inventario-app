@@ -211,8 +211,9 @@ curl <BG_URL>/version
 kubectl get pods -l slot=green
 
 # ─── CORTE: cambiar selector de blue → green ──────────────────────────────
+# IMPORTANTE: incluir AMBAS claves del selector para no perder `app` en el merge-patch
 kubectl patch service inventario-app-bluegreen \
-  -p '{"spec":{"selector":{"slot":"green"}}}'
+  -p '{"spec":{"selector":{"app":"inventario-app","slot":"green"}}}'
 
 # ─── DESPUÉS del corte: el tráfico va a GREEN (v2) ────────────────────────
 curl <BG_URL>/version
@@ -223,7 +224,7 @@ for i in $(seq 1 10); do curl -s <BG_URL>/version | grep color; done
 
 # ─── REVERTIR a BLUE (rollback instantáneo) ───────────────────────────────
 kubectl patch service inventario-app-bluegreen \
-  -p '{"spec":{"selector":{"slot":"blue"}}}'
+  -p '{"spec":{"selector":{"app":"inventario-app","slot":"blue"}}}'
 
 curl <BG_URL>/version
 # Respuesta esperada: {"version":"v1","color":"blue",...}
@@ -294,19 +295,20 @@ Aumentar réplicas no resuelve el problema: cada pod nuevo tardaría igualmente 
 
 ### Escaneo de seguridad con Trivy (componente extra)
 
-El workflow de CI agrega un paso entre el build y el push que escanea la imagen con [Trivy](https://github.com/aquasecurity/trivy-action). El pipeline falla automáticamente si encuentra vulnerabilidades de severidad `CRITICAL`.
+El workflow de CI agrega un paso entre el build y el push que escanea la imagen con [Trivy](https://github.com/aquasecurity/trivy-action). El paso usa `exit-code: '1'` e `ignore-unfixed: true`: **el pipeline falla** si encuentra vulnerabilidades CRITICAL con parche disponible, y la imagen **nunca se publica** en esa condición.
 
 ```yaml
 # En .github/workflows/ci-cd.yml (ya incluido):
-- name: Escanear imagen con Trivy (vulnerabilidades CRITICAL)
+- name: Escanear imagen con Trivy (falla en CRITICAL)
   uses: aquasecurity/trivy-action@master
   with:
     image-ref: 'ghcr.io/redrovan/inventario-app:<sha>'
     exit-code: '1'
+    ignore-unfixed: true
     severity: 'CRITICAL'
 ```
 
-Si Trivy encuentra CVEs críticos, el step falla con código 1 y el job `build-push` no continúa — la imagen **nunca se publica** con vulnerabilidades críticas conocidas.
+Si Trivy encuentra CVEs críticos con parche disponible, el step falla con código 1 y el job `build-push` se cancela — la imagen **nunca se publica** con vulnerabilidades críticas conocidas.
 
 ---
 

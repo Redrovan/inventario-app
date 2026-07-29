@@ -16,13 +16,16 @@ spec:
   # Cambiar slot: blue → slot: green (o viceversa) dirige TODO el tráfico
   # al nuevo deployment de forma instantánea y atómica.
   #
+  # IMPORTANTE: el patch debe incluir AMBAS claves del selector (app + slot)
+  # para que el merge-patch no elimine la clave `app` al sobrescribir el map.
+  #
   # Comando para cortar a GREEN:
   #   kubectl patch service inventario-app-bluegreen \
-  #     -p '{"spec":{"selector":{"slot":"green"}}}'
+  #     -p '{"spec":{"selector":{"app":"inventario-app","slot":"green"}}}'
   #
   # Comando para revertir a BLUE:
   #   kubectl patch service inventario-app-bluegreen \
-  #     -p '{"spec":{"selector":{"slot":"blue"}}}'
+  #     -p '{"spec":{"selector":{"app":"inventario-app","slot":"blue"}}}'
   # ─────────────────────────────────────────────────────────────────────────
   selector:
     app: inventario-app

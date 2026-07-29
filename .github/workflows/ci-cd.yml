@@ -76,19 +76,20 @@ jobs:
           cache-to: type=gha,mode=max
 
       # ─── Escaneo de seguridad con Trivy (componente extra) ─────────────────
-      # Escanea la imagen y publica el reporte en la pestaña Security de GitHub.
-      # exit-code: '0' → reporta vulnerabilidades pero NO bloquea el pipeline,
-      # permitiendo que la imagen se publique para los pasos de Kubernetes.
-      # En un entorno de producción real se usaría exit-code: '1' para CRITICAL.
-      - name: Escanear imagen con Trivy (reporte de seguridad)
+      # Escanea la imagen construida antes de publicarla.
+      # exit-code: '1' → el pipeline FALLA si encuentra vulnerabilidades CRITICAL.
+      # ignore-unfixed: true → omite CVEs sin parche disponible aún (reduce
+      # falsos positivos en la imagen base node:20-slim).
+      # Si el step falla, build-push se cancela y la imagen NO se publica.
+      - name: Escanear imagen con Trivy (falla en CRITICAL)
         uses: aquasecurity/trivy-action@master
         with:
           image-ref: '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}'
           format: 'table'
-          exit-code: '0'
+          exit-code: '1'
           ignore-unfixed: true
           vuln-type: 'os,library'
-          severity: 'CRITICAL,HIGH'
+          severity: 'CRITICAL'
 
       # ─── Publicar imagen solo si el escaneo pasó ───────────────────────────
       - name: Publicar imagen en ghcr.io
