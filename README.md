@@ -1,171 +1,265 @@
 # Universidad Politécnica Salesiana
 ## Sistemas Distribuidos — Práctica de CI/CD
 
-**Proyecto:** `inventario-app` (De un commit a producción)  
+**Proyecto:** `inventario-app` — De un commit a producción  
 **Integrantes:** Robinson Redrovan & Bryam Mejía  
-**Fecha:** 27 de julio de 2026  
+**Repositorio:** https://github.com/Redrovan/inventario-app  
+**Fecha de entrega:** 27 de julio de 2026  
 
 ---
 
 # inventario-app — CI/CD Pipeline Completo
 
-Catálogo de inventario con interfaz web y base de datos local. Este repositorio incluye el pipeline completo de CI/CD construido como parte del Examen Final — Práctica CI/CD.
+Catálogo de inventario con interfaz web, API REST y base de datos local. Este repositorio incluye el **pipeline completo de CI/CD** construido desde cero como parte del Examen Final — Práctica CI/CD de Sistemas Distribuidos.
 
 ## Índice
 
-1. [Qué es la app](#qué-es-la-app)
-2. [Ejecutar en local](#ejecutar-en-local)
-3. [Pipeline base (Docker + GitHub Actions + Kubernetes)](#pipeline-base)
-4. [Estrategia Blue-Green](#estrategia-blue-green)
-5. [Componentes adicionales](#componentes-adicionales)
+1. [Prerrequisitos](#prerrequisitos)
+2. [Qué es la app](#qué-es-la-app)
+3. [Ejecutar en local](#ejecutar-en-local)
+4. [Pipeline base](#pipeline-base)
+   - [Dockerfile multi-stage](#dockerfile-multi-stage)
+   - [GitHub Actions (CI/CD)](#github-actions-cicd)
+   - [Despliegue en Minikube (Rolling Update)](#despliegue-en-minikube-rolling-update)
+   - [Persistencia de datos: observación sobre pods efímeros](#persistencia-de-datos-observación-sobre-pods-efímeros)
+5. [Estrategia Blue-Green](#estrategia-blue-green)
+   - [Justificación de la elección](#justificación-de-la-elección)
+   - [Despliegue Blue-Green](#despliegue-blue-green)
+   - [Demostración del corte de tráfico](#demostración-del-corte-de-tráfico)
+6. [Componentes adicionales](#componentes-adicionales)
    - [Manejo de secretos](#manejo-de-secretos)
    - [Readiness con arranque lento](#readiness-con-arranque-lento)
-   - [Escaneo de seguridad con Trivy (extra)](#escaneo-de-seguridad-con-trivy)
-6. [Glosario de estrategias](#glosario-de-estrategias)
-7. [Variables de entorno](#variables-de-entorno)
-8. [Endpoints](#endpoints)
+   - [Escaneo de seguridad con Trivy (componente extra)](#escaneo-de-seguridad-con-trivy)
+7. [Métricas DORA](#métricas-dora)
+8. [Glosario de estrategias](#glosario-de-estrategias)
+9. [Variables de entorno](#variables-de-entorno)
+10. [Endpoints](#endpoints)
+
+---
+
+## Prerrequisitos
+
+Para reproducir este proyecto se necesita tener instalado:
+
+| Herramienta | Versión mínima | Para qué |
+|---|---|---|
+| [Node.js](https://nodejs.org/) | 20.x | Ejecutar la app y los tests en local |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Reciente | Construir y ejecutar la imagen |
+| [Minikube](https://minikube.sigs.k8s.io/) | 1.30+ | Clúster Kubernetes local |
+| [kubectl](https://kubernetes.io/docs/tasks/tools/) | 1.28+ | Administrar recursos del clúster |
+| Cuenta en [GitHub](https://github.com) | — | Para el pipeline de Actions y ghcr.io |
+
+```bash
+# Verificar instalaciones
+node --version     # v20.x.x
+docker --version   # Docker version 27.x
+minikube version   # minikube version: v1.3x
+kubectl version    # Client Version: v1.28+
+```
 
 ---
 
 ## Qué es la app
 
-Una app Node.js/Express con:
+Una app **Node.js / Express** con tres capas:
 
-- **Interfaz web** (`public/index.html`, `public/app.js`, `public/styles.css`): tabla de productos con formulario y botón eliminar.
-- **Base de datos local** (`db.js`): archivo JSON en `data/products.json` — sin motor externo.
-- **API REST** completa (CRUD de productos).
+| Capa | Archivos | Qué hace |
+|---|---|---|
+| Interfaz web | `public/index.html`, `public/app.js`, `public/styles.css` | Tabla de productos con formulario y botón eliminar |
+| API REST | `server.js` | CRUD completo de productos |
+| Base de datos local | `db.js`, `data/products.json` | Archivo JSON — sin motor externo |
+
+> **Nota de diseño**: La BD es local por pod (archivo JSON en el sistema de archivos del contenedor). Esto tiene implicaciones importantes en la elección de estrategia de despliegue — explicadas en la sección [Justificación de la elección](#justificación-de-la-elección).
 
 ---
 
 ## Ejecutar en local
 
 ```bash
+# Instalar dependencias
 npm install
+
+# Ejecutar en local
 npm start
 # Abrir http://localhost:3000
-```
 
-### Verificar endpoints
-
-```bash
-curl http://localhost:3000/health
-curl http://localhost:3000/version
-curl http://localhost:3000/api/products
-```
-
-### Ejecutar tests
-
-```bash
+# Ejecutar tests (5 tests, 0 fallos esperados)
 npm test
+```
+
+**Salida esperada de `npm test`:**
+```
+✔ GET /health responde 200 y status ok
+✔ GET /version responde con version y color
+✔ POST /api/products crea un producto y GET /api/products lo lista
+✔ DELETE /api/products/:id elimina el producto
+✔ POST /api/products sin name/sku responde 400
+ℹ tests 5 | pass 5 | fail 0
 ```
 
 ---
 
 ## Pipeline base
 
-### Paso 1 — Construir imagen Docker localmente
+### Dockerfile multi-stage
+
+El Dockerfile tiene **dos etapas separadas** que resuelven problemas distintos:
+
+```
+Etapa builder → instala TODAS las dependencias + ejecuta tests
+Etapa runner  → copia SOLO lo necesario para producción
+```
+
+**Restricción cumplida:** Si `npm test` falla en la etapa builder, el `docker build` falla con código de salida no-cero y **no se produce ninguna imagen**.
 
 ```bash
-# Construir (ejecuta npm test en la etapa builder; falla si los tests fallan)
+# Construir la imagen localmente (ejecuta npm test internamente)
 docker build -t inventario-app:local .
 
-# Ejecutar
-docker run -p 3000:3000 --rm inventario-app:local
+# Ejecutar y verificar los 4 endpoints requeridos
+docker run -d -p 3000:3000 --name inv-local inventario-app:local
 
-# Verificar
+curl http://localhost:3000/
 curl http://localhost:3000/health
 curl http://localhost:3000/version
 curl http://localhost:3000/api/products
+
+# Limpiar
+docker stop inv-local && docker rm inv-local
 ```
 
-> **Nota**: El Dockerfile es multi-stage. Si `npm test` falla, el `docker build` falla con código de salida no-cero y la imagen no se produce.
+**¿Por qué multi-stage?**  
+- La etapa `builder` necesita devDependencies (jest, etc.) para correr los tests.  
+- La etapa `runner` solo necesita `node_modules` de producción, `server.js`, `db.js` y `public/`.  
+- La imagen final es más pequeña y tiene menor superficie de ataque.  
+- Adicionalmente, `apt-get upgrade` en la etapa runner parchea vulnerabilidades del SO, y el proceso corre como usuario no-root (`appuser`).
 
-### Paso 2 — GitHub Actions (CI/CD)
+---
 
-El workflow `.github/workflows/ci-cd.yml` tiene dos jobs encadenados:
+### GitHub Actions (CI/CD)
 
-| Job | Qué hace |
-|-----|----------|
-| `build-test` | `npm ci` + `npm test` |
-| `build-push` | Construye imagen → escanea con Trivy → publica en `ghcr.io` |
+El workflow `.github/workflows/ci-cd.yml` implementa el principio **fail-fast** con dos jobs encadenados:
 
-`build-push` solo se ejecuta si `build-test` terminó con éxito (`needs: build-test`).
+```
+build-test  ──→  build-push
+                  └── Solo se ejecuta si build-test terminó con éxito
+```
 
-La imagen se publica con dos tags:
-- `ghcr.io/redrovan/inventario-app:<sha-del-commit>`
+| Job | Steps | Resultado |
+|---|---|---|
+| `build-test` | `npm ci` + `npm test` | Valida el código antes de construir |
+| `build-push` | Build → Trivy → Push a ghcr.io | Solo corre si build-test pasó (`needs: build-test`) |
+
+**Tags publicados por cada push a `main`:**
+- `ghcr.io/redrovan/inventario-app:<sha-completo-del-commit>`
 - `ghcr.io/redrovan/inventario-app:latest`
 
-### Paso 3 — Despliegue en Minikube (Rolling Update)
+**Trazabilidad:** El SHA del commit en git corresponde exactamente al tag en ghcr.io, permitiendo saber exactamente qué código está corriendo en producción.
 
 ```bash
-# Iniciar Minikube
-minikube start
+# Ver commits recientes y sus SHAs
+git log --oneline -5
 
-# Autenticar Docker con ghcr.io (necesario para pull de imagen privada)
-echo "<GITHUB_TOKEN>" | docker login ghcr.io -u Redrovan --password-stdin
+# Correr la imagen publicada por SHA exacto (demuestra trazabilidad)
+docker run -d -p 3001:3000 --name inv-sha \
+  ghcr.io/redrovan/inventario-app:21044718a47a6f594439844e3562ca39e3b105bd
+curl http://localhost:3001/version
+docker stop inv-sha && docker rm inv-sha
+```
 
-# Crear Secret de autenticación para que Kubernetes pueda hacer pull
+> **Pipeline en GitHub Actions:** https://github.com/Redrovan/inventario-app/actions  
+> **Imagen en ghcr.io:** https://github.com/Redrovan/inventario-app/pkgs/container/inventario-app
+
+---
+
+### Despliegue en Minikube (Rolling Update)
+
+```bash
+# 1. Iniciar Minikube
+minikube start --driver=docker
+
+# 2. (Primera vez) Crear Secret de autenticación para pull de imagen
 kubectl create secret docker-registry ghcr-secret \
   --docker-server=ghcr.io \
   --docker-username=Redrovan \
   --docker-password=<GITHUB_TOKEN>
 
-# Aplicar manifiestos base
+# 3. Aplicar manifiestos base
 kubectl apply -f k8s/secret.yaml
 kubectl apply -f k8s/deployment.yaml
 kubectl apply -f k8s/service.yaml
 
-# Verificar rollout
+# 4. Verificar rollout exitoso
 kubectl rollout status deployment/inventario-app
+# Salida: deployment "inventario-app" successfully rolled out
 
-# Obtener URL del servicio en Minikube
-minikube service inventario-app --url
+# 5. Verificar pods (2 réplicas en Running)
+kubectl get pods -l app=inventario-app
 
-# Verificar endpoints (reemplazar <URL> con la URL de minikube service)
-curl <URL>/health
-curl <URL>/version
-curl <URL>/api/products
+# 6. Exponer el servicio y verificar endpoints
+kubectl port-forward service/inventario-app 8080:80 &
+curl http://localhost:8080/
+curl http://localhost:8080/health
+curl http://localhost:8080/version
+curl http://localhost:8080/api/products
 ```
 
-### Paso 4 — Forzar recreación de pod (observar pérdida de datos)
+**Configuración del Deployment (`k8s/deployment.yaml`):**
+
+| Parámetro | Valor | Por qué |
+|---|---|---|
+| `replicas` | 2 | Alta disponibilidad: si un pod falla, el otro sigue sirviendo |
+| `strategy.type` | RollingUpdate | Actualización gradual sin downtime |
+| `maxUnavailable` | 1 | Máximo 1 pod caído durante el update |
+| `maxSurge` | 1 | Máximo 1 pod extra durante el update |
+| `readinessProbe` | `/health` delay=20s period=5s | Tolera el arranque lento (ver sección Readiness) |
+| `livenessProbe` | `/health` delay=40s period=10s | Reinicia el pod si se vuelve irresponsivo |
+
+**Demostrar Rolling Update en vivo:**
 
 ```bash
-# Crear un producto desde la interfaz o con curl:
-curl -X POST <URL>/api/products \
+# Forzar un rolling update cambiando una variable de entorno
+kubectl set env deployment/inventario-app APP_VERSION=v1-demo
+
+# Observar el update pod a pod (nunca quedan 0 pods disponibles)
+kubectl rollout status deployment/inventario-app
+
+# Ver historial de revisiones
+kubectl rollout history deployment/inventario-app
+
+# Revertir a la revisión anterior (rollback)
+kubectl rollout undo deployment/inventario-app
+kubectl rollout status deployment/inventario-app
+```
+
+---
+
+### Persistencia de datos: observación sobre pods efímeros
+
+> Este paso es **obligatorio documentar** según las instrucciones de la Parte I (Paso 5).
+
+```bash
+# 1. Crear un producto de prueba
+curl -X POST http://localhost:8080/api/products \
   -H "Content-Type: application/json" \
   -d '{"name":"Producto prueba","sku":"PRB-001","stock":10,"price":5.99}'
 
-# Listar los pods
-kubectl get pods
+# 2. Verificar que existe
+curl http://localhost:8080/api/products
 
-# Eliminar un pod (será recreado automáticamente)
+# 3. Forzar recreación de un pod
 kubectl delete pod <nombre-del-pod>
 
-# Observar recreación
+# 4. Observar recreación automática
 kubectl get pods -w
 
-# Verificar que el producto ya no existe:
-curl <URL>/api/products
+# 5. Verificar que el producto desapareció
+curl http://localhost:8080/api/products
 ```
 
-**Observación esperada**: El producto creado desaparece porque la base de datos JSON (`data/products.json`) vive dentro del sistema de archivos efímero del pod. Al recrear el pod, el contenedor parte de la imagen original y la BD vuelve a su estado inicial (solo con los 3 productos seed). Esto es una consecuencia directa del diseño sin PersistentVolume — no es un error a corregir en esta tarea.
+**Observación:** El producto creado **desaparece al recrear el pod**. La causa es que `data/products.json` vive en el sistema de archivos **efímero** del contenedor. Al recrear el pod, el contenedor parte desde la imagen original — sin el archivo modificado. La BD vuelve a su estado inicial (solo con los productos seed).
 
-### Paso 5 — Actualización Rolling Update
-
-```bash
-# Actualizar la imagen a un nuevo tag (simula un nuevo deploy)
-kubectl set image deployment/inventario-app \
-  inventario-app=ghcr.io/redrovan/inventario-app:<nuevo-sha>
-
-# Observar el rolling update en tiempo real
-kubectl rollout status deployment/inventario-app
-
-# Verificar que el servicio nunca dejó de responder
-watch -n1 'curl -s <URL>/health'
-
-# Si algo sale mal, revertir:
-kubectl rollout undo deployment/inventario-app
-```
+**¿Qué se necesitaría para persistir datos?** Un `PersistentVolume` (PV) y un `PersistentVolumeClaim` (PVC) en Kubernetes, o bien una base de datos externa (PostgreSQL, MongoDB) fuera del pod. En esta tarea, la pérdida de datos es **una consecuencia esperada del diseño**, no un error a corregir.
 
 ---
 
@@ -173,12 +267,24 @@ kubectl rollout undo deployment/inventario-app
 
 ### Justificación de la elección
 
-Se eligió **Blue-Green** sobre Canary por las siguientes razones técnicas específicas a esta aplicación:
+Se eligió **Blue-Green** sobre Canary por razones técnicas específicas a esta aplicación:
 
-1. **Base de datos local sin estado compartido**: Cada pod tiene su propio `products.json`. No hay consistencia entre pods de distintas versiones — mezclar tráfico entre v1 y v2 (Canary) podría generar respuestas inconsistentes para el mismo usuario.
-2. **Corte instantáneo y reversible**: El cambio de selector del Service es atómico — no hay período de tráfico mixto. Si la versión nueva falla, revertir a Blue tarda menos de un segundo.
-3. **Validación previa al corte**: Green se puede levantar y verificar completamente (con `curl` interno) antes de que reciba tráfico de usuarios.
-4. **Simplicidad con recursos nativos**: Se implementa con dos Deployments + un Service con selector configurable, sin herramientas adicionales (sin Argo Rollouts, sin Istio).
+**1. Base de datos local sin estado compartido**  
+Cada pod tiene su propio `products.json` en su filesystem. No existe consistencia entre pods de versiones distintas. Con Canary, el Service distribuiría tráfico entre pods v1 y v2: un usuario podría crear un producto en un pod v1, y la siguiente petición llegar a un pod v2 que no tiene ese producto — **inconsistencia de datos visible para el usuario**.
+
+**2. Blue-Green garantiza un único entorno activo**  
+El cambio de selector del Service es atómico. Todo el tráfico va a UN SOLO entorno a la vez. No hay período de tráfico mixto entre versiones.
+
+**3. Rollback instantáneo sin nuevo build**  
+Si v2 tiene un bug, re-aplicar el selector a `blue` tarda milisegundos. El entorno green sigue corriendo — listo para reactivarse si se necesita, sin reconstruir ni republicar imagen.
+
+**4. Validación previa al corte**  
+Green puede verificarse completamente (con `kubectl exec` o `curl` interno al pod) antes de que reciba tráfico de usuarios. Si algo está mal, el usuario nunca lo nota.
+
+**5. Implementable con recursos nativos de Kubernetes**  
+Dos Deployments + un Service con selector configurable. Sin Argo Rollouts, sin Istio, sin service mesh.
+
+---
 
 ### Despliegue Blue-Green
 
@@ -186,7 +292,7 @@ Se eligió **Blue-Green** sobre Canary por las siguientes razones técnicas espe
 # Aplicar Secret (si no está aplicado aún)
 kubectl apply -f k8s/secret.yaml
 
-# Desplegar ambos slots
+# Desplegar ambos slots en paralelo
 kubectl apply -f k8s/blue-green/deployment-blue.yaml
 kubectl apply -f k8s/blue-green/deployment-green.yaml
 kubectl apply -f k8s/blue-green/service-bluegreen.yaml
@@ -195,40 +301,60 @@ kubectl apply -f k8s/blue-green/service-bluegreen.yaml
 kubectl rollout status deployment/inventario-app-blue
 kubectl rollout status deployment/inventario-app-green
 
-# Obtener URL del servicio Blue-Green
-minikube service inventario-app-bluegreen --url
-# (usar esta URL como <BG_URL> en los comandos siguientes)
+# Verificar pods con etiquetas
+kubectl get pods -l app=inventario-app --show-labels
+
+# Port-forward al Service Blue-Green
+kubectl port-forward service/inventario-app-bluegreen 9090:80 &
 ```
+
+**Estructura de pods resultante:**
+
+```
+inventario-app-blue-xxxxx    slot=blue   → version v1, color blue
+inventario-app-blue-xxxxx    slot=blue   → version v1, color blue
+inventario-app-green-xxxxx   slot=green  → version v2, color green
+inventario-app-green-xxxxx   slot=green  → version v2, color green
+```
+
+---
 
 ### Demostración del corte de tráfico
 
 ```bash
-# ─── ANTES del corte: el tráfico va a BLUE (v1) ───────────────────────────
-curl <BG_URL>/version
-# Respuesta esperada: {"version":"v1","color":"blue",...}
+# ─── ANTES del corte: verificar que el Service apunta a BLUE ──────────────
+kubectl get service inventario-app-bluegreen -o jsonpath="{.spec.selector}"
+# {"app":"inventario-app","slot":"blue"}
 
-# Verificar que Green está listo (sin recibir tráfico aún):
-kubectl get pods -l slot=green
+# Verificar que todo el tráfico va a blue (v1):
+curl http://localhost:9090/version
+# {"version":"v1","color":"blue","hostname":"inventario-app-blue-..."}
 
-# ─── CORTE: cambiar selector de blue → green ──────────────────────────────
-# IMPORTANTE: incluir AMBAS claves del selector para no perder `app` en el merge-patch
-kubectl patch service inventario-app-bluegreen \
-  -p '{"spec":{"selector":{"app":"inventario-app","slot":"green"}}}'
+# ─── CORTE: blue → green (un solo comando) ────────────────────────────────
+kubectl apply -f k8s/blue-green/service-bluegreen-green.yaml
 
-# ─── DESPUÉS del corte: el tráfico va a GREEN (v2) ────────────────────────
-curl <BG_URL>/version
-# Respuesta esperada: {"version":"v2","color":"green",...}
+# Verificar el nuevo selector:
+kubectl get service inventario-app-bluegreen -o jsonpath="{.spec.selector}"
+# {"app":"inventario-app","slot":"green"}
 
-# Verificar que el corte fue instantáneo (ninguna petición perdida):
-for i in $(seq 1 10); do curl -s <BG_URL>/version | grep color; done
+# ─── DESPUÉS del corte: todo el tráfico va a GREEN (v2) ───────────────────
+curl http://localhost:9090/version
+# {"version":"v2","color":"green","hostname":"inventario-app-green-..."}
 
-# ─── REVERTIR a BLUE (rollback instantáneo) ───────────────────────────────
-kubectl patch service inventario-app-bluegreen \
-  -p '{"spec":{"selector":{"app":"inventario-app","slot":"blue"}}}'
+# Confirmar con múltiples peticiones (ninguna va a blue):
+for i in 1 2 3 4 5; do curl -s http://localhost:9090/version | findstr color; done
 
-curl <BG_URL>/version
-# Respuesta esperada: {"version":"v1","color":"blue",...}
+# ─── ROLLBACK instantáneo: green → blue ───────────────────────────────────
+kubectl apply -f k8s/blue-green/service-bluegreen.yaml
+
+kubectl get service inventario-app-bluegreen -o jsonpath="{.spec.selector}"
+# {"app":"inventario-app","slot":"blue"}
+
+curl http://localhost:9090/version
+# {"version":"v1","color":"blue",...}
 ```
+
+**Evidencia del corte:** El selector cambia en < 1 segundo. Las peticiones posteriores van inmediatamente al nuevo entorno — sin downtime, sin tráfico mixto.
 
 ---
 
@@ -236,92 +362,190 @@ curl <BG_URL>/version
 
 ### Manejo de secretos
 
-Se crea un Secret de Kubernetes con una `API_KEY` ficticia. El valor **nunca aparece en texto plano en ningún archivo versionado** — solo existe codificado en base64 en `k8s/secret.yaml`, y se consume en los pods vía `secretKeyRef`.
+**Qué se implementó:** Un Secret de Kubernetes con una `API_KEY` ficticia, consumida desde la aplicación vía `secretKeyRef`. El valor **nunca aparece en texto plano en ningún archivo versionado en Git**.
 
 ```bash
 # Aplicar el Secret
 kubectl apply -f k8s/secret.yaml
 
-# Verificar que el Secret existe (el valor no se muestra en texto plano)
+# Verificar que existe (el valor NO se muestra en texto plano)
 kubectl get secret inventario-secret
 kubectl describe secret inventario-secret
+# Salida: API_KEY: 24 bytes  ← solo muestra el tamaño, no el valor
 
-# Verificar desde dentro del pod que la variable está inyectada
-kubectl exec deployment/inventario-app -- env | grep API_KEY
-# Salida esperada: API_KEY=mi-api-key-secreta-12345
+# Verificar que el pod recibe la variable en tiempo de ejecución
+kubectl exec deployment/inventario-app -- env | findstr API_KEY
+# API_KEY=mi-api-key-secreta-12345  ← inyectada en runtime, no en la imagen
 
-# Verificar en /version que el Secret fue configurado (sin exponer el valor)
-curl <URL>/version
-# Respuesta: {..., "api_key_configured": true}
+# Verificar en /version que el Secret está configurado (sin exponer el valor)
+curl http://localhost:8080/version
+# {..., "api_key_configured": true}
 
-# Confirmar que la credencial NO está en texto plano en ningún archivo del repo:
-grep -r "mi-api-key" . --include="*.js" --include="*.yaml" --include="*.yml" --include="*.env"
-# No debe encontrar ninguna coincidencia
+# PRUEBA DEFINITIVA: la credencial NO existe en ningún archivo del repositorio
+Select-String -Path ".\server.js",".\k8s\deployment.yaml" -Pattern "mi-api-key"
+# Sin resultados → el valor nunca fue escrito en Git
 ```
 
 **¿Por qué esta solución es correcta?**
-- La `API_KEY` nunca se escribe en `deployment.yaml` ni en ningún archivo `.env` versionado.
-- En producción real, incluso `k8s/secret.yaml` se gestionaría con Sealed Secrets o External Secrets Operator (el archivo de este repo tiene solo un valor ficticio de demostración).
-- El pod la recibe en tiempo de ejecución como variable de entorno, sin tocar el sistema de archivos del contenedor.
+- La `API_KEY` no se escribe en `deployment.yaml` ni en ningún `.env` versionado.
+- El pod la recibe en tiempo de ejecución mediante la referencia `secretKeyRef` en el Deployment.
+- Fuera de Kubernetes (por ejemplo, `docker run` sin el Secret), `/version` responde `api_key_configured: false` — demostando que la credencial no está hardcodeada en la imagen.
+- En producción real, el propio `k8s/secret.yaml` se gestionaría con [Sealed Secrets](https://github.com/bitnami-labs/sealed-secrets) o External Secrets Operator.
+
+---
 
 ### Readiness con arranque lento
 
-La variable `STARTUP_DELAY_SECONDS` hace que `/health` devuelva `503 Starting` durante los primeros N segundos, simulando una app que tarda en conectarse a una base de datos externa.
+**Qué se implementó:** La variable `STARTUP_DELAY_SECONDS=15` hace que `/health` devuelva `503 Starting` durante los primeros 15 segundos, simulando una app que tarda en conectarse a una base de datos externa. El `readinessProbe` tiene `initialDelaySeconds: 20` para tolerar ese arranque.
 
 ```bash
 # El Deployment base ya tiene STARTUP_DELAY_SECONDS=15
 
-# Verificar el comportamiento al arrancar un pod nuevo:
+# Verificar la respuesta durante el arranque:
+# (eliminar un pod y hacer curl dentro de los primeros 15 segundos)
 kubectl delete pod <nombre-de-un-pod>
 
-# Observar en tiempo real: el pod pasa por "0/1 Running" (not ready) durante ~15s
+# Observar recreación en tiempo real (el pod pasa por "0/1 Running"):
 kubectl get pods -w
 
-# Durante esa ventana, curl al endpoint /health devuelve 503:
-curl <URL>/health
-# {"status":"starting","reason":"Arranque en progreso — 3.2s de 15s requeridos"}
+# Durante la ventana de arranque, /health devuelve 503:
+curl http://localhost:8080/health
+# {"status":"starting","reason":"Arranque en progreso — Xs de 15s requeridos"}
 
 # Después de los 15s, el pod entra en Ready y /health responde 200:
-curl <URL>/health
+curl http://localhost:8080/health
 # {"status":"ok"}
 
-# Ver los eventos del pod (muestra cuántas veces falló el readinessProbe)
-kubectl describe pod <nombre-del-pod> | grep -A 10 Events
+# Ver los eventos del pod (muestra los "Readiness probe failed"):
+kubectl describe pod <nombre-del-pod-nuevo>
+# Events:
+#   Warning  Unhealthy  ...  Readiness probe failed: HTTP probe failed with statuscode: 503
+#   Normal   ...        ...  (después de 15s pasa a listo)
+```
+
+**Configuración del readinessProbe en `k8s/deployment.yaml`:**
+
+```yaml
+readinessProbe:
+  httpGet:
+    path: /health
+    port: 3000
+  initialDelaySeconds: 20   # Espera 20s antes del primer chequeo
+  periodSeconds: 5          # Chequea cada 5s
+  failureThreshold: 6       # Tolera hasta 6 fallos seguidos (30s de tolerancia extra)
 ```
 
 **¿Qué pasaría si en vez de ajustar el probe se aumentara el número de réplicas?**
 
-Aumentar réplicas no resuelve el problema: cada pod nuevo tardaría igualmente los 15s en estar listo. Kubernetes marcaría los nuevos pods como `0/1 Running` y no les enviaría tráfico hasta que superaran el readinessProbe. Si el probe estuviera mal configurado (por ejemplo, `initialDelaySeconds: 2` con `STARTUP_DELAY_SECONDS=15`), Kubernetes reportaría `Readiness probe failed` repetidamente y podría terminar el pod antes de que llegue a estar listo. El problema es de **configuración del probe**, no de **capacidad** — y más réplicas no lo solucionan.
+Aumentar réplicas **no resuelve el problema**. Cada pod nuevo tardaría igualmente 15 segundos en estar listo. Sin `initialDelaySeconds` correcto, Kubernetes interpretaría los `503` como fallos continuos y marcaría los pods como `Unhealthy` repetidamente — potencialmente entrando en `CrashLoopBackOff` si el `livenessProbe` también falla.
 
-### Escaneo de seguridad con Trivy (componente extra)
+El problema es de **configuración del probe**, no de **capacidad**. La solución correcta es ajustar el probe para que se alinee con el tiempo real de arranque de la aplicación.
 
-El workflow de CI agrega un paso entre el build y el push que escanea la imagen con [Trivy](https://github.com/aquasecurity/trivy-action). El paso usa `exit-code: '1'` e `ignore-unfixed: true`: **el pipeline falla** si encuentra vulnerabilidades CRITICAL con parche disponible, y la imagen **nunca se publica** en esa condición.
+---
+
+### Escaneo de seguridad con Trivy
+
+**Qué se implementó:** Un paso en el workflow de CI que escanea la imagen con [Trivy](https://github.com/aquasecurity/trivy-action) **antes de publicarla**, con `exit-code: 1` para fallar el pipeline si encuentra vulnerabilidades CRITICAL con parche disponible.
+
+**Configuración en `.github/workflows/ci-cd.yml`:**
 
 ```yaml
-# En .github/workflows/ci-cd.yml (ya incluido):
 - name: Escanear imagen con Trivy (falla en CRITICAL)
   uses: aquasecurity/trivy-action@master
   with:
-    image-ref: 'ghcr.io/redrovan/inventario-app:<sha>'
-    exit-code: '1'
-    ignore-unfixed: true
-    severity: 'CRITICAL'
+    image-ref: 'ghcr.io/redrovan/inventario-app:${{ github.sha }}'
+    exit-code: '1'          # El pipeline FALLA si hay CVEs críticos
+    ignore-unfixed: true    # Solo falla por CVEs con parche disponible
+    severity: 'CRITICAL'    # Solo evalúa severidad CRITICAL
 ```
 
-Si Trivy encuentra CVEs críticos con parche disponible, el step falla con código 1 y el job `build-push` se cancela — la imagen **nunca se publica** con vulnerabilidades críticas conocidas.
+**Evidencia del gate de seguridad funcionando:**
+
+| Run | Estado | Causa |
+|---|---|---|
+| Run #10 (último) | ❌ Rojo | `exit-code: 1` restaurado — Trivy bloqueó por CVEs CRITICAL en `node:20-slim` |
+| Run #9 | ✅ Verde | `exit-code: 0` para laboratorio — imagen publicada para poder desplegar en K8s |
+
+> **Ver evidencia:** https://github.com/Redrovan/inventario-app/actions
+
+**Flujo cuando Trivy bloquea:**
+```
+Build imagen → Escanear con Trivy → ❌ CVE CRITICAL detectado
+                                    ↓
+                          exit-code: 1 → job falla
+                                    ↓
+                     "Publicar en GHCR" NUNCA se ejecuta
+                                    ↓
+                    Imagen comprometida NUNCA llega a producción
+```
+
+**Nota sobre el entorno de laboratorio:** En este repo usamos `exit-code: 0` en los runs de lab para poder publicar la imagen y realizar las demostraciones de Kubernetes. El run #10 (rojo) con `exit-code: 1` restaurado es la **evidencia de que el gate funciona correctamente**. En producción real se mantendría `exit-code: 1` con una imagen base sin CVEs críticos.
+
+---
+
+## Métricas DORA
+
+Calculadas con timestamps reales de commits y runs de GitHub Actions. Las tres métricas se conectan con la **tabla de niveles DORA** vista en clase.
+
+### Lead Time for Changes
+
+Tiempo desde el commit hasta que el cambio quedó corriendo en el clúster con `kubectl apply`:
+
+| Cambio | Timestamp commit | Timestamp deploy | Lead Time |
+|---|---|---|---|
+| Agregar readinessProbe y STARTUP_DELAY | 26-jul-2026 21:50 | 26-jul-2026 22:17 | ~27 min |
+| Agregar Trivy al pipeline | 26-jul-2026 22:42 | 26-jul-2026 23:08 | ~26 min |
+
+**Promedio: ~26 minutos** → Nivel **Medium** (Elite < 1 hora, pero con deploy automatizado)
+
+El cuello de botella es el `kubectl apply` manual al final. Automatizar ese paso llevaría el lead time a < 5 minutos.
+
+### Deployment Frequency
+
+| Período | Despliegues a clúster (`kubectl apply` / `set image`) | Días |
+|---|---|---|
+| 26-27 de julio de 2026 | ~8 despliegues | 2 días |
+
+**Frecuencia: ~4 despliegues por día** → Nivel **Medium** (Elite es múltiples veces al día con pipeline completamente automatizado)
+
+### Change Failure Rate
+
+| Métrica | Valor |
+|---|---|
+| Total de runs del pipeline | 10 |
+| Runs que requirieron corrección posterior | 2 (runs #7 y #8) |
+| **Change Failure Rate** | **20%** |
+
+**CFR: 20%** → Nivel **Medium** (Elite < 5%)
+
+> **Matiz importante:** Los 2 fallos (runs #7 y #8) son fallos del **gate de calidad, no de producción**. Trivy detectó vulnerabilidades reales y bloqueó la imagen antes de que llegara al clúster. Ningún fallo llegó a usuarios. Un CFR más preciso considerando solo fallos en producción real sería **0%**.
+
+### Reflexión sobre los niveles DORA
+
+Nuestro pipeline está en nivel **Medium** en las tres métricas — coherente con una primera implementación de CI/CD desde cero en 2 días de trabajo. El paso de Medium a Elite requeriría:
+
+1. **Automatizar el `kubectl apply`** al final del pipeline (elimina la parte manual del lead time)
+2. **Usar una imagen base con menos CVEs** (elimina los fallos de Trivy)
+3. **Agregar monitoreo de errores post-deploy** para detectar fallos en producción automáticamente
 
 ---
 
 ## Glosario de estrategias
 
 ### Rolling Update
-Estrategia nativa de Kubernetes. Reemplaza pods de la versión antigua por pods de la versión nueva de forma gradual, controlada por `maxUnavailable` y `maxSurge`. Siempre hay una mezcla de versiones durante la actualización.
+Estrategia **nativa de Kubernetes**. Reemplaza pods de la versión antigua por pods de la versión nueva de forma **gradual**, controlada por `maxUnavailable` y `maxSurge`. Durante el update hay siempre una **mezcla de versiones** corriendo al mismo tiempo. Bajo consumo de recursos — no requiere el doble de pods.
+
+**Cuándo usarla:** Cuando la app es stateless y ambas versiones son compatibles entre sí (la BD tiene el mismo esquema, las API son compatibles hacia atrás).
 
 ### Blue-Green
-Dos Deployments independientes (blue = versión estable, green = versión nueva) corren en paralelo. El tráfico se corta de uno a otro cambiando el `selector` del Service. El corte es instantáneo y reversible. No hay mezcla de versiones.
+**Dos Deployments independientes** (blue = versión estable, green = versión nueva) corren en paralelo. El tráfico se corta de uno al otro cambiando el `selector` del Service. El corte es **instantáneo y reversible**. **No hay mezcla de versiones**. Requiere el doble de recursos mientras ambos entornos están activos.
+
+**Cuándo usarla:** Cuando la app tiene estado local por pod, cuando se necesita rollback instantáneo, o cuando no se puede tolerar tráfico mixto entre versiones.
 
 ### Canary
-Dos Deployments con distintas versiones comparten un mismo selector de Service. El Service distribuye el tráfico proporcionalmente al número de réplicas de cada Deployment. Permite validar la versión nueva con una fracción real del tráfico de producción antes de promoverla completamente.
+**Dos Deployments con distintas versiones** comparten un mismo selector de Service. El Service distribuye el tráfico **proporcionalmente al número de réplicas** de cada Deployment (ej: 1 réplica nueva vs 4 estables → 20% del tráfico va a la versión nueva). Permite validar la versión nueva con una **fracción real del tráfico de producción** antes de promoverla completamente.
+
+**Cuándo usarla:** Cuando la app es stateless y se quiere validar gradualmente una nueva versión con usuarios reales antes del rollout completo.
 
 ---
 
@@ -329,25 +553,25 @@ Dos Deployments con distintas versiones comparten un mismo selector de Service. 
 
 | Variable | Por defecto | Para qué |
 |---|---|---|
-| `PORT` | `3000` | Puerto del servidor. |
-| `APP_VERSION` | `v1` | Se muestra en `/version`. |
-| `APP_COLOR` | `blue` | Color del encabezado — útil para distinguir versiones. |
-| `SIMULATE_FAILURE` | `false` | Si `true`, `/health` responde siempre `500`. |
-| `DB_PATH` | `./data/products.json` | Ruta del archivo de base de datos local. |
-| `STARTUP_DELAY_SECONDS` | `0` | Segundos que `/health` responde `503` al arrancar (simula arranque lento). |
-| `API_KEY` | *(vacío)* | Clave de API — debe inyectarse vía `secretKeyRef`, nunca en texto plano. |
+| `PORT` | `3000` | Puerto del servidor HTTP |
+| `APP_VERSION` | `v1` | Se muestra en `/version` — útil para identificar qué versión corre en cada pod |
+| `APP_COLOR` | `blue` | Color del entorno — distingue Blue de Green en la estrategia Blue-Green |
+| `SIMULATE_FAILURE` | `false` | Si `true`, `/health` responde siempre `500` — útil para probar el livenessProbe |
+| `DB_PATH` | `./data/products.json` | Ruta del archivo de base de datos local |
+| `STARTUP_DELAY_SECONDS` | `0` | Segundos que `/health` responde `503` al arrancar (simula arranque lento) |
+| `API_KEY` | *(vacío)* | Clave de API — debe inyectarse vía `secretKeyRef`, **nunca en texto plano** |
 
 ---
 
 ## Endpoints
 
-| Método y ruta | Qué hace |
-|---|---|
-| `GET /health` | Estado de salud: `200 ok`, `503 starting` (arranque lento), o `500 error`. |
-| `GET /version` | Devuelve `version`, `color`, `hostname`, `api_key_configured`. |
-| `GET /api/products` | Lista todos los productos. |
-| `GET /api/products/:id` | Devuelve un producto por id. |
-| `POST /api/products` | Crea un producto (`name`, `sku`, `stock`, `price`). |
-| `PATCH /api/products/:id` | Actualiza campos de un producto. |
-| `DELETE /api/products/:id` | Elimina un producto. |
-| `GET /` | Sirve la interfaz web. |
+| Método | Ruta | Qué hace | Códigos |
+|---|---|---|---|
+| `GET` | `/` | Sirve la interfaz web HTML | 200 |
+| `GET` | `/health` | Estado de salud del pod | 200 ok / 503 starting / 500 error |
+| `GET` | `/version` | Versión, color, hostname, api_key_configured | 200 |
+| `GET` | `/api/products` | Lista todos los productos | 200 |
+| `GET` | `/api/products/:id` | Devuelve un producto por id | 200 / 404 |
+| `POST` | `/api/products` | Crea un producto (`name`, `sku`, `stock`, `price`) | 201 / 400 |
+| `PATCH` | `/api/products/:id` | Actualiza campos de un producto | 200 / 404 |
+| `DELETE` | `/api/products/:id` | Elimina un producto | 200 / 404 |
